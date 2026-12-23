@@ -1,131 +1,97 @@
-<?xml version='1.0' encoding='utf-8'?>
-<ui version="4.0">
-  <class>Dialog</class>
-  <widget class="QDialog" name="Dialog">
-    <property name="windowTitle">
-      <string>Clip &amp; Reproject OSM</string>
-    </property>
-    <property name="geometry">
-      <rect>
-        <x>0</x>
-        <y>0</y>
-        <width>560</width>
-        <height>370</height>
-      </rect>
-    </property>
-    <layout class="QVBoxLayout" name="verticalLayout">
-      <item>
-        <layout class="QFormLayout" name="formLayout">
-          <item row="0" column="0">
-            <widget class="QLabel" name="label_0">
-              <property name="text">
-                <string>Папка с SHP-файлами</string>
-              </property>
-            </widget>
-          </item>
-          <item row="0" column="1">
-            <widget class="QgsFileWidget" name="osm_path" />
-          </item>
-          <item row="1" column="0">
-            <widget class="QLabel" name="label_1">
-              <property name="text">
-                <string>Файл административной границы</string>
-              </property>
-            </widget>
-          </item>
-          <item row="1" column="1">
-            <widget class="QgsFileWidget" name="adm_shp" />
-          </item>
-          <item row="2" column="0">
-            <widget class="QLabel" name="label_2">
-              <property name="text">
-                <string>Название поля атрибута</string>
-              </property>
-            </widget>
-          </item>
-          <item row="2" column="1">
-            <widget class="QLineEdit" name="field_name">
-              <property name="placeholderText">
-                <string>Например: ref</string>
-              </property>
-            </widget>
-          </item>
-          <item row="3" column="0">
-            <widget class="QLabel" name="label_3">
-              <property name="text">
-                <string>Значение атрибута</string>
-              </property>
-            </widget>
-          </item>
-          <item row="3" column="1">
-            <widget class="QLineEdit" name="attr_value">
-              <property name="placeholderText">
-                <string>Например: RU-NVS</string>
-              </property>
-            </widget>
-          </item>
-          <item row="4" column="0">
-            <widget class="QLabel" name="label_4">
-              <property name="text">
-                <string>Код EPSG целевой CRS</string>
-              </property>
-            </widget>
-          </item>
-          <item row="4" column="1">
-            <widget class="QLineEdit" name="epsg_code">
-              <property name="text">
-                <string>4326</string>
-              </property>
-            </widget>
-          </item>
-          <item row="5" column="0">
-            <widget class="QLabel" name="label_5">
-              <property name="text">
-                <string>Папка результатов</string>
-              </property>
-            </widget>
-          </item>
-          <item row="5" column="1">
-            <widget class="QgsFileWidget" name="result_path" />
-          </item>
-        </layout>
-      </item>
-      <item>
-        <widget class="QCheckBox" name="show_results">
-          <property name="text">
-            <string>Отобразить результаты на карте</string>
-          </property>
-          <property name="checked">
-            <bool>true</bool>
-          </property>
-        </widget>
-      </item>
-      <item>
-        <widget class="QLabel" name="status_label">
-          <property name="text">
-            <string>Заполните параметры обработки.</string>
-          </property>
-          <property name="wordWrap">
-            <bool>true</bool>
-          </property>
-        </widget>
-      </item>
-      <item>
-        <widget class="QDialogButtonBox" name="buttonBox">
-          <property name="standardButtons">
-            <set>QDialogButtonBox::Cancel|QDialogButtonBox::Ok</set>
-          </property>
-        </widget>
-      </item>
-    </layout>
-  </widget>
-  <customwidgets>
-    <customwidget>
-      <class>QgsFileWidget</class>
-      <extends>QWidget</extends>
-      <header>qgsfilewidget.h</header>
-    </customwidget>
-  </customwidgets>
-  <resources />
-  <connections />
-</ui>
+"""Интерфейс и предварительная проверка всех параметров."""
+
+import traceback
+from pathlib import Path
+
+from qgis.core import Qgis, QgsMessageLog
+from qgis.gui import QgsFileWidget
+from qgis.PyQt import QtWidgets, uic
+from qgis.PyQt.QtCore import QTimer
+from qgis.PyQt.QtGui import QIntValidator
+
+from .processor import Params
+from .validation import validate_spatial
+
+FORM_CLASS, _ = uic.loadUiType(str(Path(__file__).with_name("clip_reproject_dialog_base.ui")))
+
+
+class ClipReprojectDialog(QtWidgets.QDialog, FORM_CLASS):
+    """Диалог ввода параметров с предварительной валидацией."""
+
+    def __init__(self, parent=None):
+        """Настраивает поля, валидатор и сигналы формы."""
+        super().__init__(parent)
+        self.setupUi(self)
+        self.epsg_code.setValidator(QIntValidator(1, 2147483647, self))
+        self.osm_path.setStorageMode(QgsFileWidget.GetDirectory)
+        self.result_path.setStorageMode(QgsFileWidget.GetDirectory)
+        self.adm_shp.setStorageMode(QgsFileWidget.GetFile)
+        self.adm_shp.setFilter("Shapefile (*.shp)")
+        self.ok_button = self.buttonBox.button(QtWidgets.QDialogButtonBox.Ok)
+        self.ok_button.setEnabled(False)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(350)
+        self.timer.timeout.connect(self.check_inputs)
+        for widget in (self.osm_path, self.adm_shp, self.result_path):
+            widget.fileChanged.connect(self.schedule_check)
+        for widget in (self.field_name, self.attr_value, self.epsg_code):
+            widget.textChanged.connect(self.schedule_check)
+        self.buttonBox.accepted.connect(self.accept)
+        self.buttonBox.rejected.connect(self.reject)
+        self.check_inputs()
+
+    def parameters(self):
+        """Считывает форму и удаляет внешние пробелы.
+
+        Returns:
+            Объект Params с текущими значениями полей.
+        """
+        return Params(
+            self.osm_path.filePath().strip(),
+            self.adm_shp.filePath().strip(),
+            self.field_name.text().strip(),
+            self.attr_value.text().strip(),
+            self.epsg_code.text().strip(),
+            self.result_path.filePath().strip(),
+            self.show_results.isChecked(),
+        )
+
+    def schedule_check(self, *_):
+        """Блокирует запуск и планирует проверку после изменения формы."""
+        self.ok_button.setEnabled(False)
+        self.status_label.setText("Проверка входных данных…")
+        self.status_label.setStyleSheet("")
+        self.timer.start()
+
+    def check_inputs(self):
+        """Проверяет поля, отображает статус и управляет кнопкой OK.
+
+        Returns:
+            True, если параметры корректны; иначе False.
+        """
+        try:
+            validate_spatial(self.parameters())
+        except ValueError as exc:
+            self.status_label.setText(str(exc))
+            self.status_label.setStyleSheet("color: #b54835;")
+            self.ok_button.setEnabled(False)
+            return False
+        except Exception:
+            QgsMessageLog.logMessage(traceback.format_exc(), "Clip Reproject", Qgis.Critical)
+            self.status_label.setText("Ошибка проверки. Подробности в журнале Clip Reproject.")
+            self.status_label.setStyleSheet("color: #b54835;")
+            self.ok_button.setEnabled(False)
+            return False
+        self.status_label.setText("Все параметры корректны. Можно запускать обработку.")
+        self.status_label.setStyleSheet("color: #25834b;")
+        self.ok_button.setEnabled(True)
+        return True
+
+    def accept(self):
+        """Повторно проверяет форму перед подтверждением диалога."""
+        self.timer.stop()
+        if not self.check_inputs():
+            QtWidgets.QMessageBox.warning(self, "Ошибка ввода", self.status_label.text())
+            return
+        super().accept()
